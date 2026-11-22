@@ -32,6 +32,7 @@ from ._emoji_replace import _emoji_replace
 from ._export_format import CONSOLE_HTML_FORMAT, CONSOLE_SVG_FORMAT
 from ._fileno import get_fileno
 from ._log_render import FormatTimeCallable, LogRender
+from .ansi import re_ansi
 from .align import Align, AlignMethod
 from .color import ColorSystem, blend_rgb
 from .control import Control
@@ -92,6 +93,73 @@ _TERM_COLORS = {
     "256color": ColorSystem.EIGHT_BIT,
     "16color": ColorSystem.STANDARD,
 }
+
+
+def _readline_is_active(console: "Console") -> bool:
+    """Check if the builtin :func:`input` will use readline.
+
+    Python uses its readline implementation only if the module is imported,
+    and both ``sys.stdin`` and ``sys.stdout`` are connected to a terminal.
+    The readline module is not built in on Windows, where other libraries may
+    use the name without taking over :func:`input`.
+
+    Args:
+        console (Console): Console instance requesting input.
+
+    Returns:
+        bool: True if readline is active.
+    """
+    if WINDOWS or "readline" not in sys.modules:
+        return False
+    for file in (sys.stdin, sys.stdout):
+        try:
+            if not file.isatty():
+                return False
+        except (AttributeError, ValueError):
+            return False
+    # readline writes the prompt itself, which only lands on the console's file
+    # if that file is stdout
+    return console.file is sys.stdout
+
+
+def _input_with_readline(
+    console: "Console",
+    prompt: TextType,
+    *,
+    markup: bool = True,
+    emoji: bool = True,
+) -> str:
+    """Get input from the user, working around a bug in readline.
+
+    When readline is imported it takes over :func:`input`, but doesn't know
+    about the prompt already printed by the console. Since readline considers
+    the prompt to be zero width, the cursor is positioned incorrectly when the
+    user moves the cursor, which breaks the display (the cursor may even
+    overwrite the prompt when typing).
+
+    The fix is to let readline render the prompt itself, but with any ANSI
+    escape codes wrapped in ``\\001`` and ``\\002`` markers, so that readline
+    excludes them from the (visible) width of the prompt. This is the same
+    convention used by shells such as bash for colored prompts.
+
+    Args:
+        console (Console): Console instance requesting input.
+        prompt (str | Text): Text to render in the prompt.
+        markup (bool): Enable console markup (requires a str prompt).
+        emoji (bool): Enable emoji (requires a str prompt).
+
+    Returns:
+        str: Text read from stdin.
+    """
+    if not prompt or not _readline_is_active(console):
+        # No readline; the console displays the prompt and input() reads the line.
+        if prompt:
+            console.print(prompt, markup=markup, emoji=emoji, end="")
+        return input()
+    # Let readline display the prompt, so that it knows its width
+    with console.capture() as capture:
+        console.print(prompt, markup=markup, emoji=emoji, end="")
+    return input(re_ansi.sub(lambda match: f"\x01{match.group(0)}\x02", capture.get()))
 
 
 class ConsoleDimensions(NamedTuple):
@@ -2170,17 +2238,18 @@ class Console:
         Returns:
             str: Text read from stdin.
         """
-        if prompt:
-            self.print(prompt, markup=markup, emoji=emoji, end="")
         if password:
+            if prompt:
+                self.print(prompt, markup=markup, emoji=emoji, end="")
             import getpass as _getpass_mod
 
             result = _getpass_mod.getpass("", stream=stream)
+        elif stream:
+            if prompt:
+                self.print(prompt, markup=markup, emoji=emoji, end="")
+            result = stream.readline()
         else:
-            if stream:
-                result = stream.readline()
-            else:
-                result = input()
+            result = _input_with_readline(self, prompt, markup=markup, emoji=emoji)
         return result
 
     def export_text(self, *, clear: bool = True, styles: bool = False) -> str:

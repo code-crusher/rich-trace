@@ -19,6 +19,7 @@ from rich.console import (
     ScreenUpdate,
     group,
 )
+from rich.console import _readline_is_active
 from rich.control import Control
 from rich.measure import measure_renderables
 from rich.padding import Padding
@@ -412,6 +413,122 @@ def test_input_password(monkeypatch, capsys) -> None:
     user_input = console.input(prompt="foo:", password=True)
     assert capsys.readouterr().out == "foo:"
     assert user_input == "bar"
+
+
+def test_input_no_readline(monkeypatch, capsys) -> None:
+    """Without readline the console displays the prompt, and input() gets no prompt."""
+    prompts: list[str] = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        return "bar"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    console = Console()
+    user_input = console.input(prompt="foo:")
+    assert prompts == [""]
+    assert capsys.readouterr().out == "foo:"
+    assert user_input == "bar"
+
+
+def test_input_readline(monkeypatch, capsys) -> None:
+    """With readline active, input() renders the prompt, with ANSI codes wrapped
+    in \x01/\x02 markers so that readline excludes them from the prompt width."""
+    prompts: list[str] = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        sys.stdout.write(prompt)  # readline displays the prompt itself
+        return "bar"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr("rich.console._readline_is_active", lambda console: True)
+    console = Console(force_terminal=True, _environ={"TERM": "xterm-256color"})
+    user_input = console.input(prompt="foo [cyan](bar)[/cyan]: ")
+    (prompt,) = prompts
+    assert prompt == (
+        "foo \x01\x1b[1;36m\x02(\x01\x1b[0m\x02"
+        "\x01\x1b[36m\x02bar\x01\x1b[0m\x02"
+        "\x01\x1b[1;36m\x02)\x01\x1b[0m\x02: "
+    )
+    # the console itself doesn't write the prompt; readline (here: the fake
+    # input) displays it
+    assert capsys.readouterr().out == prompt
+    assert user_input == "bar"
+
+
+def test_input_readline_empty_prompt(monkeypatch, capsys) -> None:
+    """An empty prompt is not rendered, even with readline active."""
+    prompts: list[str] = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        return "bar"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr("rich.console._readline_is_active", lambda console: True)
+    console = Console()
+    user_input = console.input()
+    assert prompts == [""]
+    assert capsys.readouterr().out == ""
+    assert user_input == "bar"
+
+
+def test_input_readline_inactive_console_file(monkeypatch) -> None:
+    """With readline active but a console writing elsewhere, the console displays
+    the prompt, and input() gets no prompt."""
+    prompts: list[str] = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        return "bar"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr("rich.console._readline_is_active", lambda console: False)
+    file = io.StringIO()
+    console = Console(file=file)
+    user_input = console.input(prompt="foo:")
+    assert prompts == [""]
+    assert file.getvalue() == "foo:"
+    assert user_input == "bar"
+
+
+class _FakeTTY(io.StringIO):
+    """A file that reports a configured isatty() result."""
+
+    def __init__(self, is_tty: bool) -> None:
+        super().__init__()
+        self._is_tty = is_tty
+
+    def isatty(self) -> bool:
+        return self._is_tty
+
+
+@pytest.mark.parametrize(
+    "readline_imported,stdin_tty,stdout_tty,is_stdout,expected",
+    [
+        (False, True, True, True, False),
+        (True, False, True, True, False),
+        (True, True, False, True, False),
+        (True, True, True, False, False),
+        (True, True, True, True, True),
+    ],
+)
+def test_readline_is_active(
+    monkeypatch, readline_imported, stdin_tty, stdout_tty, is_stdout, expected
+) -> None:
+    """Readline is used only if imported, if stdin and stdout are ttys, and if
+    the console writes to stdout."""
+    stdin = _FakeTTY(stdin_tty)
+    stdout = _FakeTTY(stdout_tty)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    if readline_imported:
+        monkeypatch.setitem(sys.modules, "readline", mock.MagicMock())
+    else:
+        monkeypatch.delitem(sys.modules, "readline", raising=False)
+    console = Console(file=stdout if is_stdout else io.StringIO())
+    assert _readline_is_active(console) is expected
 
 
 def test_status() -> None:
